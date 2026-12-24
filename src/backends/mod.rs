@@ -1,5 +1,6 @@
 //! Per-target-os backend registration. The `DRIVERS` slice is ordered
-//! by the preference documented in the crate README: on Linux,
+//! by the preference documented in the crate README: on Linux and
+//! fullrust,
 //! `pipewire → pulse → alsa → oss`; on Windows, `wasapi → asio`; on
 //! macOS, `coreaudio`.
 
@@ -13,8 +14,8 @@ use crate::backend::Backend;
 /// symbols is reported against the library itself.
 #[cfg(any(
     all(
-        target_os = "linux",
-        any(feature = "alsa", feature = "oss", feature = "pulse")
+        any(target_os = "linux", target_os = "fullrust"),
+        any(feature = "alsa", feature = "pulse")
     ),
     all(target_os = "windows", feature = "wasapi"),
     all(target_os = "macos", feature = "coreaudio")
@@ -46,13 +47,13 @@ pub(crate) fn bind_error(
     }
 }
 
-#[cfg(all(target_os = "linux", feature = "alsa"))]
+#[cfg(all(any(target_os = "linux", target_os = "fullrust"), feature = "alsa"))]
 pub(crate) mod alsa;
-#[cfg(all(target_os = "linux", feature = "oss"))]
+#[cfg(all(any(target_os = "linux", target_os = "fullrust"), feature = "oss"))]
 pub(crate) mod oss;
-#[cfg(all(target_os = "linux", feature = "pipewire"))]
+#[cfg(all(any(target_os = "linux", target_os = "fullrust"), feature = "pipewire"))]
 pub(crate) mod pipewire;
-#[cfg(all(target_os = "linux", feature = "pulse"))]
+#[cfg(all(any(target_os = "linux", target_os = "fullrust"), feature = "pulse"))]
 pub(crate) mod pulse;
 
 #[cfg(all(target_os = "windows", feature = "asio"))]
@@ -69,7 +70,7 @@ pub(crate) mod coreaudio;
 pub(crate) mod mock;
 
 pub(crate) fn drivers() -> &'static [&'static dyn Backend] {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
     {
         &[
             #[cfg(feature = "pipewire")]
@@ -104,7 +105,12 @@ pub(crate) fn drivers() -> &'static [&'static dyn Backend] {
             &mock::MockBackend,
         ]
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "fullrust",
+        target_os = "windows",
+        target_os = "macos"
+    )))]
     {
         &[
             #[cfg(feature = "mock")]

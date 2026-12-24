@@ -118,7 +118,9 @@ impl PulseLib {
             soname: SONAME,
             source: e,
         })?;
-        <Self as Bindings>::load(lib)
+        // SAFETY: the declarations mirror the stable libpulse-simple.so.0
+        // C ABI, and the bindings own the library handle.
+        unsafe { <Self as Bindings>::load(lib) }
             .map(Arc::new)
             .map_err(|e| bind_error("pulse", SONAME, PULSE_SYMBOLS, e))
     }

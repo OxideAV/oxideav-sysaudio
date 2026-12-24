@@ -168,7 +168,9 @@ impl AtLib {
             soname: "AudioToolbox",
             source: e,
         })?;
-        <Self as Bindings>::load(lib)
+        // SAFETY: the declarations mirror AudioToolbox's public C ABI, and
+        // the bindings own the framework handle.
+        unsafe { <Self as Bindings>::load(lib) }
             .map(Arc::new)
             .map_err(|e| bind_error("coreaudio", "AudioToolbox", AT_SYMBOLS, e))
     }
@@ -313,10 +315,9 @@ impl CaLib {
             "CoreAudio.framework/CoreAudio",
             "CoreAudio",
         ];
-        // SAFETY: the system framework's initialisers are trusted.
-        unsafe { Library::open_first(CANDIDATES) }
-            .and_then(<Self as Bindings>::load)
-            .map(Arc::new)
+        // SAFETY: the system framework's initialisers are trusted, and the
+        // declarations mirror its public C ABI.
+        unsafe { <Self as Bindings>::open_first(CANDIDATES) }.map(Arc::new)
     }
 }
 
@@ -371,10 +372,9 @@ impl CfLib {
             "CoreFoundation.framework/CoreFoundation",
             "CoreFoundation",
         ];
-        // SAFETY: the system framework's initialisers are trusted.
-        unsafe { Library::open_first(CANDIDATES) }
-            .and_then(<Self as Bindings>::load)
-            .map(Arc::new)
+        // SAFETY: the system framework's initialisers are trusted, and the
+        // declarations mirror its public C ABI.
+        unsafe { <Self as Bindings>::open_first(CANDIDATES) }.map(Arc::new)
     }
 }
 

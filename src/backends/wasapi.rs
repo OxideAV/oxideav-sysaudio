@@ -452,7 +452,9 @@ impl WinLibs {
             soname: "ole32.dll",
             source: e,
         })?;
-        let ole32 = <Ole32 as Bindings>::load(ole32)
+        // SAFETY: `Ole32` mirrors the documented Win32 COM entry points of
+        // ole32.dll, and the struct keeps the module loaded.
+        let ole32 = unsafe { <Ole32 as Bindings>::load(ole32) }
             .map_err(|e| bind_error("wasapi", "ole32.dll", OLE32_SYMBOLS, e))?;
         // SAFETY: as above.
         let kernel32 =
@@ -461,7 +463,9 @@ impl WinLibs {
                 soname: "kernel32.dll",
                 source: e,
             })?;
-        let kernel32 = <Kernel32 as Bindings>::load(kernel32)
+        // SAFETY: `Kernel32` mirrors the documented Win32 signatures of
+        // kernel32.dll, and the struct keeps the module loaded.
+        let kernel32 = unsafe { <Kernel32 as Bindings>::load(kernel32) }
             .map_err(|e| bind_error("wasapi", "kernel32.dll", KERNEL32_SYMBOLS, e))?;
         Ok(Arc::new(WinLibs { ole32, kernel32 }))
     }

@@ -32,4 +32,12 @@ coreaudio = []
 mock = []
 
 [dependencies]
-dlsym = "0.0.2"
+dlsym = "0.2.1"
+
+# The OSS backend drives `/dev/dsp` with direct system calls, the same on
+# glibc Linux and on static fullrust builds.
+[target.'cfg(any(target_os = "linux", target_os = "fullrust"))'.dependencies]
+oscall = "0.1.11"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("fullrust"))'] }

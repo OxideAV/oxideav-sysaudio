@@ -17,11 +17,15 @@ audio SDK is installed.
 | Linux   | PipeWire  | Stub        | `libpipewire-0.3.so.0` (not yet wired)                                        |
 | Linux   | PulseAudio| Functional  | `libpulse-simple.so.0`                                                        |
 | Linux   | ALSA      | Functional  | `libasound.so.2`                                                              |
-| Linux   | OSS       | Functional  | `/dev/dsp` via dlopen'd libc (`open`/`close`/`write`/`ioctl`)                 |
+| Linux   | OSS       | Functional  | `/dev/dsp` via direct system calls (`openat`/`write`/`ioctl`), no libc needed |
 | Windows | WASAPI    | Functional  | `ole32.dll` + `kernel32.dll` (COM vtables invoked by hand, shared-mode)       |
 | Windows | ASIO      | Stub        | Vendor-supplied DLLs under `HKLM\SOFTWARE\ASIO` (not yet wired)               |
 | macOS   | CoreAudio | Functional  | `AudioToolbox.framework` (AudioQueue API)                                     |
 | any     | Mock      | Test-only   | none — virtual discard/capture sink (non-default cargo feature `mock`)       |
+
+Static `*-unknown-linux-fullrust` builds get the same Linux backends.
+PulseAudio and ALSA load through dlsym's fullrust loader, which needs the
+system's dynamic loader and libraries at run time. OSS needs neither.
 
 `probe()` returns the subset of these whose shared object loads AND
 whose dummy-open succeeds, in the documented preference order:

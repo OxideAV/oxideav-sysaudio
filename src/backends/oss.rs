@@ -17,89 +17,72 @@
 #![allow(non_camel_case_types)]
 #![allow(non_snake_case)]
 
-use std::ffi::{CString, c_char, c_int, c_uint, c_void};
+use std::ffi::{c_int, c_ulong, c_void};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use dlsym::{Bindings, Library};
+use oscall::OwnedHandle;
+use oscall::io::unix::ioctl;
+use oscall::raw::linux::syscall;
 
-use super::bind_error;
 use crate::backend::{Backend, Callback};
 use crate::format::{CallbackInfo, SampleFormat, StreamFormat, StreamRequest};
 use crate::stream::StreamImpl;
 use crate::{Error, Result};
 
 // ---------------------------------------------------------------------------
-// libc symbols — open/close/write/ioctl. The OSS interface is a kernel
-// UAPI exposed as a character device, so all userspace surface needed
-// to drive it lives in plain libc. We dlopen rather than link to keep
-// `oxideav-sysaudio` free of build-time C deps just like the other
-// Linux backends.
+// System calls. The OSS interface is a kernel UAPI exposed as a character
+// device: `openat`, `write` and `ioctl` on `/dev/dsp` are all it needs.
+// oscall makes them directly, so this backend works the same in a glibc
+// program and in a static fullrust one with no libc at all.
 // ---------------------------------------------------------------------------
 
-/// `open(2)` flags from `<fcntl.h>`. Stable Linux kernel UAPI: `O_WRONLY`
-/// is octal 1, `O_NONBLOCK` is octal 0o4000. Reading them off the libc
-/// header would also work but the values are kernel-fixed across glibc /
-/// musl / dietlibc on every Linux distro.
-const O_WRONLY: c_int = 1;
-const O_NONBLOCK: c_int = 0o4000;
+/// `openat(2)` flags from the kernel's `<asm-generic/fcntl.h>`, the same on
+/// every architecture oscall supports.
+const O_WRONLY: usize = 0o1;
+const O_NONBLOCK: usize = 0o4000;
+const O_CLOEXEC: usize = 0o2000000;
+/// `openat(2)`'s "relative to the current directory" descriptor.
+const AT_FDCWD: i32 = -100;
 
-/// Glibc declares `ioctl`'s request as `unsigned long` on 64-bit Linux,
-/// the same width as `c_ulong`. We use a local alias so the binding
-/// matches without dragging the `c_ulong` ambiguity through the rest of
-/// the file.
-type c_ulong_ioctl = u64;
+/// The `ioctl` request type: the kernel takes an `unsigned long`.
+type c_ulong_ioctl = c_ulong;
 
-dlsym::library! {
-    /// The four libc entry points that drive a `/dev/dsp` fd.
-    struct OssLib {
-        unsafe extern "C" {
-            fn open(path: *const c_char, flags: c_int, mode: c_uint) -> c_int;
-            fn close(fd: c_int) -> c_int;
-            fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
-            /// `ioctl` is variadic in libc; we only ever pass it a pointer (to an
-            /// int that the kernel reads-modifies-writes back into for the OSS
-            /// `_IOWR` family), so binding a fixed 3-arg signature is portable.
-            fn ioctl(fd: c_int, request: c_ulong_ioctl, arg: *mut c_void) -> c_int;
+/// Opens an OSS character device for writing, close-on-exec.
+///
+/// The open itself is non-blocking so a device held by another program
+/// fails with `EBUSY` at once instead of hanging. With `blocking` the
+/// handle then switches to blocking writes, which the worker thread uses.
+fn open_device(path: &str, blocking: bool) -> oscall::Result<OwnedHandle> {
+    let fd = oscall::raw::with_cstr(path, |c| {
+        // SAFETY: `c` is a NUL-terminated path that outlives the call, and
+        // the flags are valid `openat` flags.
+        unsafe {
+            syscall!(
+                OPENAT,
+                AT_FDCWD,
+                c.as_ptr(),
+                O_WRONLY | O_NONBLOCK | O_CLOEXEC,
+                0
+            )
         }
+    })?;
+    // SAFETY: a successful `openat` returns a new descriptor nobody else owns.
+    let handle = unsafe { OwnedHandle::from_raw(fd as i32) };
+    if blocking {
+        oscall::io::set_nonblocking(&handle, false)?;
     }
+    Ok(handle)
 }
 
-/// The symbols `OssLib` binds, for [`bind_error`]'s `SymbolMissing` naming.
-const OSS_SYMBOLS: &[&str] = &["open", "close", "write", "ioctl"];
-
-impl OssLib {
-    fn load_default() -> Result<Arc<Self>> {
-        // Same soname candidates as `alsa::load_libc_free` — keep the
-        // list in sync. glibc + musl + the BSD-flavoured libc on a few
-        // Linux distros all live behind one of these. `open_first`
-        // reports the last candidate's error when none loads.
-        const CANDIDATES: &[&str] = &["libc.so.6", "libc.so", "libc.musl-x86_64.so.1"];
-        // SAFETY: libc is already loaded in this process; re-opening it
-        // runs no initialiser we do not already trust.
-        let lib = unsafe { Library::open_first(CANDIDATES) }.map_err(|e| Error::LibraryLoad {
-            backend: "oss",
-            soname: "libc.so.6",
-            source: e,
-        })?;
-        <Self as Bindings>::load(lib)
-            .map(Arc::new)
-            .map_err(|e| bind_error("oss", "libc.so.6", OSS_SYMBOLS, e))
-    }
-}
-
-fn lib() -> Result<Arc<OssLib>> {
-    static CACHED: OnceLock<Mutex<Option<Arc<OssLib>>>> = OnceLock::new();
-    let slot = CACHED.get_or_init(|| Mutex::new(None));
-    let mut g = slot.lock().unwrap();
-    if let Some(l) = g.as_ref() {
-        return Ok(l.clone());
-    }
-    let l = OssLib::load_default()?;
-    *g = Some(l.clone());
-    Ok(l)
+/// Sends an OSS `_IOWR(.., int)` request, which reads `value` and writes
+/// back what the driver granted.
+fn ioctl_int(handle: &OwnedHandle, request: c_ulong_ioctl, value: &mut c_int) -> bool {
+    // SAFETY: every request passed here takes a pointer to one `int` that
+    // the driver reads and writes for the duration of the call.
+    unsafe { ioctl(handle, request, (value as *mut c_int).cast::<c_void>()) }.is_ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -169,67 +152,39 @@ impl Backend for OssBackend {
         "oss"
     }
     fn description(&self) -> &'static str {
-        "OSS / /dev/dsp (libc via dlsym)"
+        "OSS / /dev/dsp (direct system calls)"
     }
 
     fn probe(&self) -> Result<()> {
-        let l = lib()?;
-        // O_NONBLOCK so a busy device returns -EBUSY rather than blocking
-        // probe(). A throwaway-open with no `ioctl` is enough to learn
-        // whether the character device exists and is openable; the real
-        // `open()` path does the format negotiation.
-        let path = CString::new("/dev/dsp").unwrap();
-        unsafe {
-            let fd = l.open(path.as_ptr(), O_WRONLY | O_NONBLOCK, 0);
-            if fd < 0 {
-                return Err(Error::DeviceOpen {
-                    backend: "oss",
-                    detail: "open(/dev/dsp): errno set".into(),
-                });
-            }
-            l.close(fd);
-        }
+        // A throwaway open with no `ioctl` is enough to learn whether the
+        // character device exists and is openable; the real `open()` path
+        // does the format negotiation. The handle closes when dropped.
+        open_device("/dev/dsp", false).map_err(|e| Error::DeviceOpen {
+            backend: "oss",
+            detail: format!("open(/dev/dsp): {e}"),
+        })?;
         Ok(())
     }
 
     fn open(&self, req: StreamRequest, cb: Callback) -> Result<Box<dyn StreamImpl>> {
-        let l = lib()?;
         // OSS has no per-endpoint enumeration; honour `req.device` by
         // letting the caller name an alternate character device
         // (`/dev/dsp1`, `/dev/dsp_hw0`, …). `None` keeps the historical
         // default of `/dev/dsp`.
-        let path_str = req.device.as_deref().unwrap_or("/dev/dsp");
-        let path = CString::new(path_str).map_err(|_| Error::DeviceOpen {
-            backend: "oss",
-            detail: "device id contains an interior NUL byte".into(),
-        })?;
+        let path = req.device.as_deref().unwrap_or("/dev/dsp");
         // Blocking write semantics on the worker thread match what the
         // ALSA + PulseAudio backends do; the worker stops when the atomic
-        // flag flips.
-        let fd = unsafe { l.open(path.as_ptr(), O_WRONLY, 0) };
-        if fd < 0 {
-            return Err(Error::DeviceOpen {
-                backend: "oss",
-                detail: format!("open({path_str})"),
-            });
-        }
-
-        // Configure format / channels / rate. From here on a failure
-        // path closes the fd.
-        let res = configure_and_spawn(l.clone(), fd, req, cb);
-        match res {
-            Ok(stream) => Ok(stream),
-            Err(e) => {
-                unsafe { l.close(fd) };
-                Err(e)
-            }
-        }
+        // flag flips. A failed configuration drops (and closes) the handle.
+        let device = open_device(path, true).map_err(|e| Error::DeviceOpen {
+            backend: "oss",
+            detail: format!("open({path}): {e}"),
+        })?;
+        configure_and_spawn(Arc::new(device), req, cb)
     }
 }
 
 fn configure_and_spawn(
-    l: Arc<OssLib>,
-    fd: c_int,
+    device: Arc<OwnedHandle>,
     req: StreamRequest,
     cb: Callback,
 ) -> Result<Box<dyn StreamImpl>> {
@@ -238,9 +193,7 @@ fn configure_and_spawn(
     // the granted value back through the same pointer. Each call here
     // therefore both requests and discovers.
     let mut fmt: c_int = AFMT_S16_LE;
-    if unsafe { l.ioctl(fd, SNDCTL_DSP_SETFMT, &mut fmt as *mut c_int as *mut c_void) } < 0
-        || fmt != AFMT_S16_LE
-    {
+    if !ioctl_int(&device, SNDCTL_DSP_SETFMT, &mut fmt) || fmt != AFMT_S16_LE {
         return Err(Error::UnsupportedFormat {
             backend: "oss",
             detail: format!("driver refused S16_LE (got 0x{fmt:x})"),
@@ -248,15 +201,7 @@ fn configure_and_spawn(
     }
 
     let mut channels: c_int = req.channels.clamp(1, 8) as c_int;
-    if unsafe {
-        l.ioctl(
-            fd,
-            SNDCTL_DSP_CHANNELS,
-            &mut channels as *mut c_int as *mut c_void,
-        )
-    } < 0
-        || channels < 1
-    {
+    if !ioctl_int(&device, SNDCTL_DSP_CHANNELS, &mut channels) || channels < 1 {
         return Err(Error::UnsupportedFormat {
             backend: "oss",
             detail: format!("driver refused channel count (got {channels})"),
@@ -264,9 +209,7 @@ fn configure_and_spawn(
     }
 
     let mut rate: c_int = req.sample_rate as c_int;
-    if unsafe { l.ioctl(fd, SNDCTL_DSP_SPEED, &mut rate as *mut c_int as *mut c_void) } < 0
-        || rate <= 0
-    {
+    if !ioctl_int(&device, SNDCTL_DSP_SPEED, &mut rate) || rate <= 0 {
         return Err(Error::UnsupportedFormat {
             backend: "oss",
             detail: format!("driver refused sample rate (got {rate})"),
@@ -294,8 +237,7 @@ fn configure_and_spawn(
     let queued_frames = Arc::new(AtomicI32::new(0));
 
     let state = OssWorkerState {
-        lib: l.clone(),
-        fd,
+        device: device.clone(),
         cb,
         period_frames,
         channels: channels_us,
@@ -314,8 +256,7 @@ fn configure_and_spawn(
         })?;
 
     Ok(Box::new(OssStream {
-        lib: l,
-        fd: FdGuard(fd),
+        device,
         paused,
         stop,
         thread: Some(thread),
@@ -329,8 +270,7 @@ fn configure_and_spawn(
 }
 
 struct OssWorkerState {
-    lib: Arc<OssLib>,
-    fd: c_int,
+    device: Arc<OwnedHandle>,
     cb: Callback,
     period_frames: usize,
     channels: usize,
@@ -344,6 +284,7 @@ impl OssWorkerState {
     fn run(mut self) {
         let mut f32_buf = vec![0.0f32; self.period_frames * self.channels];
         let mut s16_buf = vec![0i16; self.period_frames * self.channels];
+        let mut byte_buf = vec![0u8; s16_buf.len() * 2];
 
         while !self.stop.load(Ordering::Relaxed) {
             if self.paused.load(Ordering::Relaxed) {
@@ -366,20 +307,22 @@ impl OssWorkerState {
             // many drivers so the conversion is mandatory.
             convert_f32_to_s16(&f32_buf, &mut s16_buf);
 
-            let bytes = s16_buf.len() * 2;
-            let written = unsafe {
-                self.lib
-                    .write(self.fd, s16_buf.as_ptr() as *const c_void, bytes)
-            };
-            if written < 0 {
-                // Errno: -EINTR is the only one that's recoverable per
-                // POSIX; everything else means the device went away.
-                return;
+            for (out, s) in byte_buf.as_chunks_mut::<2>().0.iter_mut().zip(&s16_buf) {
+                *out = s.to_le_bytes();
             }
+            let written = loop {
+                match oscall::io::write(&*self.device, &byte_buf) {
+                    Ok(n) => break n,
+                    // EINTR is the only recoverable error per POSIX;
+                    // anything else means the device went away.
+                    Err(e) if e.kind() == oscall::ErrorKind::Interrupted => {}
+                    Err(_) => return,
+                }
+            };
             if !self.paused.load(Ordering::Relaxed) {
                 // OSS write reports the bytes accepted; convert back
                 // to frames for the played-counter.
-                let frames_written = (written as usize) / (self.channels.max(1) * 2);
+                let frames_written = written / (self.channels.max(1) * 2);
                 self.frames_played
                     .fetch_add(frames_written as u64, Ordering::Relaxed);
             }
@@ -401,26 +344,16 @@ fn convert_f32_to_s16(src: &[f32], dst: &mut [i16]) {
     }
 }
 
-/// RAII fd holder so a panic or early `Drop::drop` on the stream still
-/// closes the device.
-struct FdGuard(c_int);
-impl FdGuard {
-    fn fd(&self) -> c_int {
-        self.0
-    }
-}
-
+/// The device handle is shared with the worker thread and closes when the
+/// last owner drops it, so a panic or early drop still releases the device.
 struct OssStream {
-    lib: Arc<OssLib>,
-    fd: FdGuard,
+    device: Arc<OwnedHandle>,
     paused: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     queued_frames: Arc<AtomicI32>,
     format: StreamFormat,
 }
-
-unsafe impl Send for OssStream {}
 
 impl StreamImpl for OssStream {
     fn play(&mut self) -> Result<()> {
@@ -445,19 +378,12 @@ impl StreamImpl for OssStream {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
-        unsafe {
-            // SYNC blocks until queued audio finishes; RESET drops it.
-            // We choose RESET to keep `Drop` snappy — a user with a
-            // long-tail buffer (e.g. 200 ms) doesn't want their program
-            // to hang at exit waiting for the trailing samples.
-            let mut dummy: c_int = 0;
-            let _ = self.lib.ioctl(
-                self.fd.fd(),
-                SNDCTL_DSP_RESET,
-                &mut dummy as *mut c_int as *mut c_void,
-            );
-            self.lib.close(self.fd.fd());
-        }
+        // SYNC blocks until queued audio finishes; RESET drops it.
+        // We choose RESET to keep `Drop` snappy — a user with a
+        // long-tail buffer (e.g. 200 ms) doesn't want their program
+        // to hang at exit waiting for the trailing samples.
+        // SAFETY: `SNDCTL_DSP_RESET` is `_IO`: it takes no argument.
+        let _ = unsafe { ioctl(&*self.device, SNDCTL_DSP_RESET, std::ptr::null_mut()) };
     }
 }
 
@@ -518,9 +444,10 @@ mod tests {
 
     #[test]
     fn o_flags_match_linux_uapi() {
-        // Kernel UAPI guarantees octal 0o1 / 0o4000 for these on every
-        // Linux architecture we care about.
+        // Kernel UAPI guarantees these octal values on every Linux
+        // architecture we care about.
         assert_eq!(O_WRONLY, 1);
         assert_eq!(O_NONBLOCK, 0o4000);
+        assert_eq!(O_CLOEXEC, 0o2000000);
     }
 }

@@ -217,7 +217,9 @@ impl AlsaLib {
             soname: SONAME,
             source: e,
         })?;
-        let asound = <Asound as Bindings>::load(lib)
+        // SAFETY: `Asound` mirrors the stable libasound.so.2 C ABI, and the
+        // bindings own the library handle.
+        let asound = unsafe { <Asound as Bindings>::load(lib) }
             .map_err(|e| bind_error("alsa", SONAME, ASOUND_SYMBOLS, e))?;
         Ok(Arc::new(AlsaLib {
             asound,
