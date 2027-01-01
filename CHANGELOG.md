@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.3](https://github.com/OxideAV/oxideav-sysaudio/compare/v0.2.2...v0.2.3) - 2027-01-01
+
+### Added
+
+- accept timed buffer hints and convert audio clocks without overflow
+
 ## [0.2.2](https://github.com/OxideAV/oxideav-sysaudio/compare/v0.2.1...v0.2.2) - 2027-01-01
 
 ### Added
