@@ -306,7 +306,10 @@ pub fn probe() -> Vec<Driver> {
 
 /// First driver returned by [`probe()`], or `None` if nothing works.
 pub fn default_driver() -> Option<Driver> {
-    probe().into_iter().next()
+    backends::drivers()
+        .iter()
+        .find(|b| b.probe().is_ok())
+        .map(|b| Driver { inner: *b })
 }
 
 /// Look up a backend by its short name (`"alsa"`, `"pulse"`,
@@ -427,6 +430,8 @@ pub fn open_default<F>(req: StreamRequest, cb: F) -> Result<Stream>
 where
     F: FnMut(&mut [f32], &CallbackInfo) + Send + 'static,
 {
+    // Even a probe may open hardware. Reject invalid requests first.
+    validate_request("default", &req)?;
     let d = default_driver()
         .ok_or_else(|| Error::NoDriver("probe() returned no working backend".into()))?;
     open(d, req, cb)
@@ -459,16 +464,53 @@ mod tests {
     use super::*;
 
     #[test]
-    fn drivers_non_empty_per_platform() {
-        // Every platform we support should have at least one compiled-in
-        // backend — even if all are stubs, the list shouldn't be empty.
-        #[cfg(any(
-            target_os = "linux",
-            target_os = "fullrust",
-            target_os = "windows",
-            target_os = "macos"
-        ))]
-        assert!(!drivers().is_empty());
+    fn drivers_match_enabled_features_in_preference_order() {
+        let expected: &[&str] = &[
+            #[cfg(all(any(target_os = "linux", target_os = "fullrust"), feature = "pipewire"))]
+            "pipewire",
+            #[cfg(all(any(target_os = "linux", target_os = "fullrust"), feature = "pulse"))]
+            "pulse",
+            #[cfg(all(any(target_os = "linux", target_os = "fullrust"), feature = "alsa"))]
+            "alsa",
+            #[cfg(all(any(target_os = "linux", target_os = "fullrust"), feature = "oss"))]
+            "oss",
+            #[cfg(all(target_os = "windows", feature = "wasapi"))]
+            "wasapi",
+            #[cfg(all(target_os = "windows", feature = "asio"))]
+            "asio",
+            #[cfg(all(target_os = "macos", feature = "coreaudio"))]
+            "coreaudio",
+            #[cfg(feature = "mock")]
+            "mock",
+        ];
+        assert_eq!(
+            drivers().iter().map(|d| d.name()).collect::<Vec<_>>(),
+            expected
+        );
+        if expected.is_empty() {
+            assert!(default_driver().is_none());
+            assert!(matches!(
+                open_default(StreamRequest::new(48_000, 2), |_, _| {}),
+                Err(Error::NoDriver(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn invalid_default_request_fails_before_driver_selection() {
+        for req in [
+            StreamRequest::new(0, 1),
+            StreamRequest::new(48_000, 0),
+            StreamRequest::new(48_000, 2).with_buffer_frames(Some(0)),
+        ] {
+            assert!(matches!(
+                open_default(req, |_, _| panic!("invalid request")),
+                Err(Error::UnsupportedFormat {
+                    backend: "default",
+                    ..
+                })
+            ));
+        }
     }
 
     #[test]

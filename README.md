@@ -85,6 +85,12 @@ Requests no backend could satisfy (`sample_rate == 0`,
 with `Error::UnsupportedFormat`, uniformly across backends, before any
 shared library is loaded.
 
+Use `req.with_buffer_duration(Duration::from_millis(5))?` after setting
+the sample rate to request a minimum number of whole frames (221 at
+44.1 kHz). The backend may choose a different period. For a playback
+clock, call `stream.format().duration_for_frames(info.frames_played)`
+on the cumulative callback count.
+
 Explicit driver selection:
 
 ```rust

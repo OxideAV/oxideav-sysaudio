@@ -4,6 +4,8 @@
 //! sample rate. Backends convert internally when the device wants
 //! something else (e.g. S16LE on very old ALSA cards).
 
+use std::time::Duration;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SampleFormat {
@@ -95,6 +97,28 @@ impl StreamRequest {
         self
     }
 
+    /// Hint a period at the current requested sample rate, rounding up
+    /// to a whole frame. Set the rate first. Changing it later leaves
+    /// the computed frame count unchanged.
+    ///
+    /// Returns [`crate::Error::UnsupportedFormat`] for a zero sample rate,
+    /// a zero duration or a period larger than `u32::MAX` frames.
+    pub fn with_buffer_duration(self, duration: Duration) -> crate::Result<Self> {
+        // Even Duration::MAX in nanoseconds times u32::MAX fits in u128.
+        let frames = (duration.as_nanos() * u128::from(self.sample_rate)).div_ceil(1_000_000_000);
+        if !(1..=u128::from(u32::MAX)).contains(&frames) {
+            return Err(crate::Error::UnsupportedFormat {
+                backend: "request",
+                detail: format!(
+                    "buffer duration {duration:?} at {} Hz must span 1..={} frames",
+                    self.sample_rate,
+                    u32::MAX
+                ),
+            });
+        }
+        Ok(self.with_buffer_frames(Some(frames as u32)))
+    }
+
     /// Override the hinted buffer size (period in frames). `None` lets
     /// the backend pick its own ~20 ms default.
     pub fn with_buffer_frames(mut self, frames: Option<u32>) -> Self {
@@ -114,6 +138,17 @@ pub struct StreamFormat {
 }
 
 impl StreamFormat {
+    /// Elapsed time for a count of interleaved frames at the actual
+    /// stream rate, rounded down to nanoseconds. Returns `None` for a
+    /// zero rate. Pass the total [`CallbackInfo::frames_played`] to
+    /// avoid accumulating rounding error across callbacks.
+    pub fn duration_for_frames(&self, frames: u64) -> Option<Duration> {
+        let rate = u64::from(self.sample_rate);
+        let seconds = frames.checked_div(rate)?;
+        let nanos = (frames % rate) * 1_000_000_000 / rate;
+        Some(Duration::new(seconds, nanos as u32))
+    }
+
     /// Build a [`StreamFormat`] from all of its fields.
     pub fn new(sample_rate: u32, channels: u16, format: SampleFormat) -> Self {
         Self {

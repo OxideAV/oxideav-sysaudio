@@ -843,9 +843,7 @@ impl StreamImpl for AlsaStream {
     }
     fn latency(&self) -> Option<Duration> {
         let frames = self.delay_frames.load(Ordering::Relaxed).max(0) as u64;
-        let rate = self.format.sample_rate.max(1) as u64;
-        let nanos = frames.saturating_mul(1_000_000_000) / rate;
-        Some(Duration::from_nanos(nanos))
+        self.format.duration_for_frames(frames)
     }
     fn stop(&mut self) {
         self.stop.store(true, Ordering::Release);
