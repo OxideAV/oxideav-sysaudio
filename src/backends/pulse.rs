@@ -21,7 +21,9 @@ use super::bind_error;
 use crate::backend::{Backend, Callback};
 use crate::format::{CallbackInfo, SampleFormat, StreamFormat, StreamRequest};
 use crate::stream::StreamImpl;
-use crate::{Error, Result};
+use crate::{Device, Error, Result};
+
+mod discovery;
 
 // ---------------------------------------------------------------------------
 // PulseAudio constants and ABI types.
@@ -224,6 +226,17 @@ impl Backend for PulseBackend {
         Ok(())
     }
 
+    fn output_devices(&self) -> Result<Vec<Device>> {
+        Ok(discovery::discover()?
+            .into_iter()
+            .map(|(dev, _)| dev)
+            .collect())
+    }
+
+    fn preferred_format(&self, device_id: Option<&str>) -> Result<StreamFormat> {
+        discovery::resolve(device_id).map(|(_, format)| format)
+    }
+
     fn open(&self, req: StreamRequest, cb: Callback) -> Result<Box<dyn StreamImpl>> {
         let l = lib()?;
         let channels = req.channels.clamp(1, 8);
@@ -234,17 +247,16 @@ impl Backend for PulseBackend {
         };
         let app = CString::new("oxideav-sysaudio").unwrap();
         let stream_name = CString::new("playback").unwrap();
-        // If the caller named a specific sink, hand it to `pa_simple_new`
-        // as `dev`. The "simple" API doesn't enumerate sinks itself, but
-        // the underlying PulseAudio server happily takes a sink name on
-        // open — callers obtain the name out-of-band (`pactl list sinks
-        // short`). `None` keeps the historical default-sink behaviour.
-        let dev_cstring = match req.device.as_deref() {
-            Some(name) => Some(CString::new(name).map_err(|_| Error::DeviceOpen {
+        // Some servers silently route an unknown name to the default
+        // sink. Verify an explicit endpoint before creating a stream.
+        let dev_cstring = if let Some(name) = req.device.as_deref() {
+            let (device, _) = discovery::resolve(Some(name))?;
+            Some(CString::new(device.id).map_err(|_| Error::DeviceOpen {
                 backend: "pulse",
                 detail: "device id contains an interior NUL byte".into(),
-            })?),
-            None => None,
+            })?)
+        } else {
+            None
         };
         let dev_ptr = dev_cstring
             .as_ref()

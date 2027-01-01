@@ -36,9 +36,8 @@ pub struct StreamRequest {
     ///
     /// - **ALSA**: passed straight to `snd_pcm_open` as the PCM name
     ///   (e.g. `"plughw:CARD=PCH,DEV=0"` or `"default"`).
-    /// - **PulseAudio**: passed as the `dev` argument of `pa_simple_new`
-    ///   (a sink name); the simple API doesn't enumerate so the caller
-    ///   typically obtains the id out-of-band via `pactl list sinks short`.
+    /// - **PulseAudio**: checked against the server's sink list before
+    ///   passing its name to `pa_simple_new`.
     /// - **WASAPI**: resolved through `IMMDeviceEnumerator::GetDevice`
     ///   against the LPWSTR endpoint id `output_devices()` returned.
     /// - **CoreAudio**: the decimal `AudioDeviceID` from `Device::id` is

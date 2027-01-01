@@ -104,8 +104,7 @@ impl Driver {
     /// [`Device::is_default`] set when the backend can identify a
     /// default (and the list is non-empty).
     ///
-    /// Backends that can only reach the default device — the PulseAudio
-    /// "simple" API, and the not-yet-wired stubs (PipeWire, OSS, ASIO) —
+    /// Backends without an enumeration API
     /// return an empty list rather than an error, so a caller can union
     /// device lists across every probed driver without per-backend
     /// special-casing. A genuine failure (library present but the
@@ -129,8 +128,7 @@ impl Driver {
     /// device list and filter.
     ///
     /// Returns `Ok(None)` rather than an error when the backend has no
-    /// enumeration path at all (the PulseAudio "simple" API and the
-    /// not-yet-wired PipeWire/OSS/ASIO stubs), so callers can union
+    /// enumeration path at all, so callers can union
     /// per-driver results without per-backend special-casing. Also
     /// returns `Ok(None)` from an enumerating backend when no device is
     /// currently flagged as default — the list was empty (no playback
@@ -164,8 +162,7 @@ impl Driver {
     /// best-effort.
     ///
     /// Returns `Ok(None)` rather than an error when the backend has no
-    /// introspection path (the PulseAudio "simple" API, the
-    /// PipeWire/OSS/ASIO stubs) — callers can union per-driver results
+    /// introspection path — callers can union per-driver results
     /// without per-backend special-casing.
     ///
     /// `device` must belong to the same `Driver` it was enumerated from;

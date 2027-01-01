@@ -33,8 +33,7 @@ pub(crate) trait Backend: Sync {
 
     /// Enumerate the playback (output) devices this backend can see,
     /// each tagged with whether it is the system default. Backends that
-    /// only know how to reach the default device (the PulseAudio
-    /// "simple" API, stubs) keep the default below and surface
+    /// lack an enumeration API keep the default below and surface
     /// [`Error::NotImplemented`]; the public layer maps that into an
     /// empty list rather than an error so callers can union device lists
     /// across drivers without special-casing.
@@ -55,8 +54,7 @@ pub(crate) trait Backend: Sync {
     /// already tags the default entry.
     ///
     /// Returns `Err(Error::NotImplemented(_))` when the backend has no
-    /// enumeration path at all (the PulseAudio "simple" API + the
-    /// not-yet-wired stubs); the public layer maps that into `Ok(None)`
+    /// enumeration path at all; the public layer maps that into `Ok(None)`
     /// so a caller can union per-driver results without per-backend
     /// special-casing. Returns `Ok(None)` from an enumerating backend
     /// when the list is empty (no playback devices currently visible to
@@ -76,8 +74,7 @@ pub(crate) trait Backend: Sync {
     /// rate on CoreAudio, the rate `snd_pcm_hw_params_set_rate_near`
     /// snaps to on ALSA. Callers use it to resample their input ahead of
     /// `open()` so the backend doesn't end up doing a hidden software
-    /// conversion. Backends that can't introspect (the PulseAudio
-    /// "simple" API, the not-yet-wired stubs) surface
+    /// conversion. Backends that can't introspect surface
     /// [`Error::NotImplemented`]; the public layer maps that into `None`
     /// so a caller can iterate every driver without per-backend
     /// special-casing.

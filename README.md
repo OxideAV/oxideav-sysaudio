@@ -15,7 +15,7 @@ audio SDK is installed.
 | Target  | Backend   | Status      | Shared object                                                                 |
 | ------- | --------- | ----------- | ----------------------------------------------------------------------------- |
 | Linux   | PipeWire  | Stub        | `libpipewire-0.3.so.0` (not yet wired)                                        |
-| Linux   | PulseAudio| Functional  | `libpulse-simple.so.0`                                                        |
+| Linux   | PulseAudio| Functional  | `libpulse-simple.so.0` for playback, `libpulse.so.0` for device discovery |
 | Linux   | ALSA      | Functional  | `libasound.so.2`                                                              |
 | Linux   | OSS       | Functional  | `/dev/dsp` via direct system calls (`openat`/`write`/`ioctl`), no libc needed |
 | Windows | WASAPI    | Functional  | `ole32.dll` + `kernel32.dll` (COM vtables invoked by hand, shared-mode)       |
@@ -120,14 +120,16 @@ for dev in d.output_devices()? {
 
 | Target  | Backend   | Enumeration source                                                         |
 | ------- | --------- | -------------------------------------------------------------------------- |
+| Linux   | PulseAudio| `pa_context_get_sink_info_list` and the server’s default sink name |
 | Linux   | ALSA      | `snd_device_name_hint("pcm")`, filtered to `IOID=Output`/duplex            |
 | Windows | WASAPI    | `IMMDeviceEnumerator::EnumAudioEndpoints(eRender, ACTIVE)` + `PKEY_Device_FriendlyName` |
 | macOS   | CoreAudio | HAL `kAudioHardwarePropertyDevices`, kept where output streams exist       |
 
-Backends that can only reach the default device (the PulseAudio
-"simple" API) and the not-yet-wired stubs (PipeWire, OSS, ASIO) return
-an **empty list** rather than an error, so a caller can union device
-lists across every probed driver without per-backend special-casing.
+PulseAudio discovery uses the [server introspection API](https://www.freedesktop.org/software/pulseaudio/doxygen/introspect_8h.html).
+It also works with PipeWire's PulseAudio service. Named opens check the
+current sink list to catch unknown devices before starting playback.
+The server can still move an active stream after a hotplug or policy change.
+Default playback requires no enumeration.
 
 `Driver::default_output_device()` is the one-call shortcut for the
 common "where does the system play right now?" query — it returns the
@@ -142,7 +144,7 @@ if let Some(dev) = d.default_output_device()? {
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-Backends without an enumeration path (PulseAudio simple API, stubs)
+Backends without an enumeration path (e.g. stubs)
 surface `Ok(None)` rather than an error, matching `output_devices()`
 so an iterating caller can union per-driver results.
 
@@ -205,7 +207,7 @@ for dev in d.output_devices()? {
 | --------- | ------------------------------------------------------------------------------- |
 | ALSA      | `id` is the PCM name; passed straight to `snd_pcm_open`.                        |
 | OSS       | `id` is the character-device path (e.g. `/dev/dsp1`, `/dev/dsp_hw0`); `None` opens `/dev/dsp`. |
-| PulseAudio| `id` is a sink name; passed as the `dev` arg of `pa_simple_new`.                |
+| PulseAudio| `id` is a sink name from `output_devices()` or `@DEFAULT_SINK@`.                |
 | WASAPI    | `id` is the LPWSTR endpoint id; resolved via `IMMDeviceEnumerator::GetDevice`.  |
 | CoreAudio | `id` is the decimal `AudioDeviceID`; HAL `kAudioDevicePropertyDeviceUID` yields the CFString, then `AudioQueueSetProperty(kAudioQueueProperty_CurrentDevice, &cfstr)` binds the queue. `latency()` follows the bound device. |
 
@@ -255,7 +257,8 @@ if let Some(fmt) = d.preferred_format(None)? {
 | WASAPI    | `IAudioClient::GetMixFormat` (the shared-mode mix engine's preferred format — typically 48 kHz f32 stereo on Windows-10/11). |
 | CoreAudio | HAL `kAudioDevicePropertyNominalSampleRate` for the rate + `kAudioStreamPropertyVirtualFormat` on the device's first output stream for the channel count. Aggregate devices stay coherent (per-stream rates may disagree). |
 | ALSA      | Throwaway `snd_pcm_open` in `NONBLOCK` mode + `snd_pcm_hw_params_any` to load the device's full param space, then `snd_pcm_hw_params_set_rate_near(48000)` and `snd_pcm_hw_params_set_channels_near(2)` to read the snapped values out of their mutable args — the same path the real `open()` walks. The PCM is closed before the call returns. |
-| Others    | `Ok(None)` — PulseAudio simple API exposes no sink introspection; OSS's `SNDCTL_DSP_*` family is in-band (committing the values to the device) so there's no read-without-write path; PipeWire/ASIO are stubs. |
+| PulseAudio | The selected sink’s sample rate and channel count, capped at eight channels for f32 playback. |
+| Others | `Ok(None)` when the driver lacks a read-only format query. |
 
 A backend without an introspection path surfaces as `Ok(None)` rather
 than an error so callers can iterate every probed driver without
@@ -290,9 +293,6 @@ locally to make environment-dependent observations hard failures).
 ## Non-goals (for now)
 
 - **Audio capture / input streams.** Output only.
-- **PulseAudio device enumeration.** The "simple" API exposes no sink
-  introspection; it returns an empty list. The full async
-  `pa_context_get_sink_info_list` path is a follow-up.
 - **Sample formats other than f32** on the public callback surface.
   Backends convert internally where the hardware insists on S16 or
   similar.
