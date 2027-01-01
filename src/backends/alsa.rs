@@ -12,7 +12,7 @@
 
 use std::ffi::{CStr, CString, c_char, c_int, c_long, c_uint, c_ulong, c_void};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -650,7 +650,7 @@ unsafe fn configure_and_spawn(
 
         let period_frames = period_actual.max(period) as usize;
         let channels = want_ch as usize;
-        let frames_played = Arc::new(AtomicU64::new(0));
+        let paused = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         // Latest `snd_pcm_delay()` reading, in frames. Negative values are
         // ALSA's "the PCM is ahead of us" which shouldn't happen for
@@ -664,7 +664,7 @@ unsafe fn configure_and_spawn(
             period_frames,
             channels,
             device_fmt_is_f32,
-            frames_played: frames_played.clone(),
+            paused: paused.clone(),
             stop: stop.clone(),
             delay_frames: delay_frames.clone(),
         };
@@ -681,6 +681,7 @@ unsafe fn configure_and_spawn(
             lib: l,
             pcm: PcmPtr(pcm),
             stop,
+            paused,
             thread: Some(thread),
             delay_frames,
             format: StreamFormat {
@@ -727,7 +728,7 @@ struct AlsaWorkerState {
     period_frames: usize,
     channels: usize,
     device_fmt_is_f32: bool,
-    frames_played: Arc<AtomicU64>,
+    paused: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     /// Published each iteration after `snd_pcm_writei` returns, read
     /// by `Stream::latency()` on another thread.
@@ -745,41 +746,57 @@ impl AlsaWorkerState {
             vec![0; self.period_frames * self.channels]
         };
 
-        while !self.stop.load(Ordering::Relaxed) {
-            let info = CallbackInfo {
-                frames_played: self.frames_played.load(Ordering::Relaxed),
-            };
-            (self.cb)(&mut f32_buf, &info);
-
-            let r = unsafe {
-                if self.device_fmt_is_f32 {
-                    self.lib.asound.snd_pcm_writei(
-                        self.pcm.0,
-                        f32_buf.as_ptr() as *const c_void,
-                        self.period_frames as c_ulong,
-                    )
-                } else {
-                    for (d, &s) in s16_buf.iter_mut().zip(f32_buf.iter()) {
-                        let v = (s.clamp(-1.0, 1.0) * 32767.0) as i32;
-                        *d = v.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-                    }
-                    self.lib.asound.snd_pcm_writei(
-                        self.pcm.0,
-                        s16_buf.as_ptr() as *const c_void,
-                        self.period_frames as c_ulong,
-                    )
+        use super::period::{Write, submit};
+        let mut frames_played = 0;
+        while !self.stop.load(Ordering::Acquire) {
+            if self.paused.load(Ordering::Acquire) {
+                // Keep PCM calls on this thread. Devices without hardware
+                // pause drain their queue and may need recovery on resume.
+                let held = unsafe { self.lib.asound.snd_pcm_pause(self.pcm.0, 1) == 0 };
+                while self.paused.load(Ordering::Acquire) && !self.stop.load(Ordering::Acquire) {
+                    std::thread::park();
                 }
-            };
-            if r < 0 {
-                // -EPIPE / -ESTRPIPE / -EBADFD → ask ALSA to recover.
-                let rec = unsafe { self.lib.asound.snd_pcm_recover(self.pcm.0, r as c_int, 1) };
-                if rec < 0 {
-                    // Unrecoverable — bail.
-                    return;
+                if held && !self.stop.load(Ordering::Acquire) {
+                    let r = unsafe { self.lib.asound.snd_pcm_pause(self.pcm.0, 0) };
+                    if r < 0 && unsafe { self.lib.asound.snd_pcm_recover(self.pcm.0, r, 1) } < 0 {
+                        return;
+                    }
                 }
                 continue;
             }
-            self.frames_played.fetch_add(r as u64, Ordering::Relaxed);
+            (self.cb)(&mut f32_buf, &CallbackInfo { frames_played });
+            if !self.device_fmt_is_f32 {
+                for (d, &s) in s16_buf.iter_mut().zip(&f32_buf) {
+                    *d = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+                }
+            }
+            if !submit(self.period_frames, &self.stop, |offset| {
+                let sample = offset * self.channels;
+                let data = if self.device_fmt_is_f32 {
+                    f32_buf[sample..].as_ptr().cast::<c_void>()
+                } else {
+                    s16_buf[sample..].as_ptr().cast::<c_void>()
+                };
+                // Both buffers are interleaved, and ALSA counts frames.
+                let r = unsafe {
+                    self.lib.asound.snd_pcm_writei(
+                        self.pcm.0,
+                        data,
+                        (self.period_frames - offset) as c_ulong,
+                    )
+                };
+                if r >= 0 {
+                    Write::Accepted(r as usize)
+                } else if unsafe { self.lib.asound.snd_pcm_recover(self.pcm.0, r as c_int, 1) } >= 0
+                {
+                    Write::Retry
+                } else {
+                    Write::Failed
+                }
+            }) {
+                return;
+            }
+            frames_played = frames_played.wrapping_add(self.period_frames as u64);
 
             // Publish driver-side queue depth for `Stream::latency()`.
             // Safe to call from this thread only (snd_pcm handles are
@@ -797,6 +814,7 @@ struct AlsaStream {
     lib: Arc<AlsaLib>,
     pcm: PcmPtr,
     stop: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     /// Latest snd_pcm_delay() reading, published by the worker.
     delay_frames: Arc<AtomicI64>,
@@ -810,19 +828,14 @@ unsafe impl Send for AlsaStream {}
 
 impl StreamImpl for AlsaStream {
     fn play(&mut self) -> Result<()> {
-        unsafe {
-            // `snd_pcm_pause(pcm, 0)` un-pauses. Many software devices
-            // return -ENOTSUP for pause; ignore that — on those devices
-            // the stream is always "playing" and we simulated pause
-            // by writing silence from the callback instead.
-            let _ = self.lib.asound.snd_pcm_pause(self.pcm.0, 0);
+        self.paused.store(false, Ordering::Release);
+        if let Some(worker) = &self.thread {
+            worker.thread().unpark();
         }
         Ok(())
     }
     fn pause(&mut self) -> Result<()> {
-        unsafe {
-            let _ = self.lib.asound.snd_pcm_pause(self.pcm.0, 1);
-        }
+        self.paused.store(true, Ordering::Release);
         Ok(())
     }
     fn format(&self) -> StreamFormat {
@@ -835,8 +848,9 @@ impl StreamImpl for AlsaStream {
         Some(Duration::from_nanos(nanos))
     }
     fn stop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         if let Some(t) = self.thread.take() {
+            t.thread().unpark();
             let _ = t.join();
         }
         unsafe {

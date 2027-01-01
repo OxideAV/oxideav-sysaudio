@@ -19,7 +19,7 @@
 
 use std::ffi::{c_int, c_ulong, c_void};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -229,7 +229,6 @@ fn configure_and_spawn(
 
     let stop = Arc::new(AtomicBool::new(false));
     let paused = Arc::new(AtomicBool::new(false));
-    let frames_played = Arc::new(AtomicU64::new(0));
     // OSS has no `SNDCTL_DSP_GETODELAY`-equivalent we can rely on across
     // every kernel; we publish the queued-byte estimate (period_frames
     // × channels × 2 bytes/frame) instead so `Stream::latency()` reports
@@ -243,7 +242,6 @@ fn configure_and_spawn(
         channels: channels_us,
         stop: stop.clone(),
         paused: paused.clone(),
-        frames_played: frames_played.clone(),
         queued_frames: queued_frames.clone(),
     };
 
@@ -276,55 +274,40 @@ struct OssWorkerState {
     channels: usize,
     stop: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
-    frames_played: Arc<AtomicU64>,
     queued_frames: Arc<AtomicI32>,
 }
 
 impl OssWorkerState {
     fn run(mut self) {
         let mut f32_buf = vec![0.0f32; self.period_frames * self.channels];
-        let mut s16_buf = vec![0i16; self.period_frames * self.channels];
-        let mut byte_buf = vec![0u8; s16_buf.len() * 2];
+        use super::period::{Write, submit};
+        let mut byte_buf = vec![0u8; f32_buf.len() * 2];
+        let mut frames_played = 0;
 
         while !self.stop.load(Ordering::Relaxed) {
-            if self.paused.load(Ordering::Relaxed) {
-                // Keep the device fed with silence rather than blocking
-                // (OSS has no soft-cork that doesn't drain); the user's
-                // callback is skipped this iteration so audio output
-                // genuinely stops.
-                for s in f32_buf.iter_mut() {
-                    *s = 0.0;
-                }
+            // Sample pause once so a concurrent change cannot cause us
+            // to count silence as played audio, or omit a real period.
+            let paused = self.paused.load(Ordering::Relaxed);
+            if paused {
+                byte_buf.fill(0);
             } else {
-                let info = CallbackInfo {
-                    frames_played: self.frames_played.load(Ordering::Relaxed),
-                };
-                (self.cb)(&mut f32_buf, &info);
+                (self.cb)(&mut f32_buf, &CallbackInfo { frames_played });
+                convert_f32_to_s16(&f32_buf, &mut byte_buf);
             }
 
-            // f32 → S16_LE. Same clamp-and-scale every consumer-grade
-            // resampler uses; OSS doesn't accept native-endian float on
-            // many drivers so the conversion is mandatory.
-            convert_f32_to_s16(&f32_buf, &mut s16_buf);
-
-            for (out, s) in byte_buf.as_chunks_mut::<2>().0.iter_mut().zip(&s16_buf) {
-                *out = s.to_le_bytes();
+            if !submit(
+                byte_buf.len(),
+                &self.stop,
+                |offset| match oscall::io::write(&*self.device, &byte_buf[offset..]) {
+                    Ok(n) => Write::Accepted(n),
+                    Err(e) if e.kind() == oscall::ErrorKind::Interrupted => Write::Retry,
+                    Err(_) => Write::Failed,
+                },
+            ) {
+                return;
             }
-            let written = loop {
-                match oscall::io::write(&*self.device, &byte_buf) {
-                    Ok(n) => break n,
-                    // EINTR is the only recoverable error per POSIX;
-                    // anything else means the device went away.
-                    Err(e) if e.kind() == oscall::ErrorKind::Interrupted => {}
-                    Err(_) => return,
-                }
-            };
-            if !self.paused.load(Ordering::Relaxed) {
-                // OSS write reports the bytes accepted; convert back
-                // to frames for the played-counter.
-                let frames_written = written / (self.channels.max(1) * 2);
-                self.frames_played
-                    .fetch_add(frames_written as u64, Ordering::Relaxed);
+            if !paused {
+                frames_played = frames_played.wrapping_add(self.period_frames as u64);
             }
             // Worker-side buffering estimate — at least one period sits
             // in our own write buffer when the loop is up to speed.
@@ -334,13 +317,10 @@ impl OssWorkerState {
     }
 }
 
-/// Stable f32 → S16_LE conversion shared with the worker's hot path.
-/// Pulled out so the test suite can exercise it directly without
-/// standing up a worker thread.
-fn convert_f32_to_s16(src: &[f32], dst: &mut [i16]) {
-    for (d, &s) in dst.iter_mut().zip(src.iter()) {
-        let v = (s.clamp(-1.0, 1.0) * 32767.0) as i32;
-        *d = v.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+/// Pack directly into the device buffer without an intermediate i16 copy.
+fn convert_f32_to_s16(src: &[f32], dst: &mut [u8]) {
+    for (d, &s) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
+        *d = ((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes();
     }
 }
 
@@ -391,6 +371,65 @@ impl StreamImpl for OssStream {
 mod tests {
     use super::*;
 
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    fn worker_writes_whole_interleaved_periods_and_advances_by_frames() {
+        use std::io::Read;
+        use std::os::fd::IntoRawFd;
+        use std::os::unix::net::UnixStream;
+
+        // A socket pair captures the exact bytes the worker submits to
+        // write(2) without requiring a DSP device or a kernel emulator.
+        let (writer, mut reader) = UnixStream::pair().unwrap();
+        // SAFETY: into_raw_fd hands sole ownership to the handle.
+        let device = Arc::new(unsafe { OwnedHandle::from_raw(writer.into_raw_fd()) });
+        let stop = Arc::new(AtomicBool::new(false));
+        let finish = stop.clone();
+        let queued = Arc::new(AtomicI32::new(0));
+        let mut positions = Vec::new();
+        let (send, recv) = std::sync::mpsc::channel();
+        let state = OssWorkerState {
+            device,
+            cb: Box::new(move |samples, info| {
+                positions.push(info.frames_played);
+                match positions.len() {
+                    1 => samples.copy_from_slice(&[-1., 0., 0.5, 1.]),
+                    2 => samples.copy_from_slice(&[1., 0.5, 0., -1.]),
+                    _ => {
+                        finish.store(true, Ordering::Relaxed);
+                        send.send(positions.clone()).unwrap();
+                    }
+                }
+            }),
+            period_frames: 2,
+            channels: 2,
+            stop,
+            paused: Arc::new(AtomicBool::new(false)),
+            queued_frames: queued.clone(),
+        };
+        state.run();
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).unwrap();
+        assert_eq!(recv.try_recv().unwrap(), [0, 2, 4]);
+        assert_eq!(queued.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            bytes,
+            [-32767i16, 0, 16383, 32767, 32767, 16383, 0, -32767]
+                .map(i16::to_le_bytes)
+                .as_flattened()
+        );
+    }
+
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    fn ordinary_file_cannot_be_used_as_a_dsp() {
+        let req = StreamRequest::new(48_000, 2).with_device("/dev/null");
+        assert!(matches!(
+            OssBackend.open(req, Box::new(|_, _| panic!("invalid device"))),
+            Err(Error::UnsupportedFormat { backend: "oss", .. })
+        ));
+    }
+
     /// Verify the `_IOC` packing against well-known OSS ABI numbers
     /// derived from the same kernel UAPI macro. `_IOWR('P', 2, int)`
     /// (`SNDCTL_DSP_SPEED`) packs as:
@@ -415,31 +454,25 @@ mod tests {
 
     #[test]
     fn convert_f32_to_s16_clamps_and_scales() {
-        let src = [-2.0f32, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0];
-        let mut dst = [0i16; 7];
+        let src = [-2.0, -1.0, -0.5, 0., 0.5, 1.0, 2.0, f32::NAN];
+        let mut dst = [0u8; 16];
         convert_f32_to_s16(&src, &mut dst);
-        // -2.0 saturates at -32767 (clamp(-1.0, 1.0) × 32767 = -32767);
-        // i16::MIN = -32768, so the secondary clamp is a no-op here.
-        assert_eq!(dst[0], -32767);
-        assert_eq!(dst[1], -32767);
-        // -0.5 × 32767 = -16383.5 → truncates to -16383 (as i32 cast).
-        assert!(dst[2] == -16383 || dst[2] == -16384);
-        assert_eq!(dst[3], 0);
-        // 0.5 × 32767 = 16383.5 → 16383.
-        assert!(dst[4] == 16383 || dst[4] == 16384);
-        assert_eq!(dst[5], 32767);
-        assert_eq!(dst[6], 32767);
+        assert_eq!(
+            dst.as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(i16::from_le_bytes)
+                .collect::<Vec<_>>(),
+            [-32767, -32767, -16383, 0, 16383, 32767, 32767, 0]
+        );
     }
 
     #[test]
     fn convert_f32_to_s16_handles_shorter_dst() {
-        // Zip stops at the shorter iterator; verify nothing panics if
-        // the worker ever feeds a mismatched pair (it shouldn't, but
-        // belt-and-braces).
-        let src = [1.0f32; 8];
-        let mut dst = [0i16; 4];
-        convert_f32_to_s16(&src, &mut dst);
-        assert!(dst.iter().all(|&x| x == 32767));
+        let mut dst = [0x55; 5];
+        convert_f32_to_s16(&[1.0; 8], &mut dst);
+        assert_eq!(dst, [0xff, 0x7f, 0xff, 0x7f, 0x55]);
     }
 
     #[test]

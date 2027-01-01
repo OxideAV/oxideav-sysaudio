@@ -51,6 +51,11 @@ pub(crate) fn bind_error(
 pub(crate) mod alsa;
 #[cfg(all(any(target_os = "linux", target_os = "fullrust"), feature = "oss"))]
 pub(crate) mod oss;
+#[cfg(all(
+    any(target_os = "linux", target_os = "fullrust"),
+    any(feature = "alsa", feature = "oss")
+))]
+mod period;
 #[cfg(all(any(target_os = "linux", target_os = "fullrust"), feature = "pipewire"))]
 pub(crate) mod pipewire;
 #[cfg(all(any(target_os = "linux", target_os = "fullrust"), feature = "pulse"))]
