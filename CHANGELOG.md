@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2](https://github.com/OxideAV/oxideav-sysaudio/compare/v0.2.1...v0.2.2) - 2027-01-01
+
+### Added
+
+- discover PulseAudio sinks, report preferred formats and check named routes
+
+### Fixed
+
+- preserve short audio writes and pause ALSA on the render thread
+
 ## [0.2.1](https://github.com/OxideAV/oxideav-sysaudio/compare/v0.2.0...v0.2.1) - 2026-12-24
 
 ### Other
