@@ -179,7 +179,7 @@ impl Backend for OssBackend {
             backend: "oss",
             detail: format!("open({path}): {e}"),
         })?;
-        configure_and_spawn(Arc::new(device), req, cb)
+        configure_and_spawn(Arc::new(device), req, cb, ioctl_int)
     }
 }
 
@@ -187,13 +187,14 @@ fn configure_and_spawn(
     device: Arc<OwnedHandle>,
     req: StreamRequest,
     cb: Callback,
+    mut negotiate: impl FnMut(&OwnedHandle, c_ulong_ioctl, &mut c_int) -> bool,
 ) -> Result<Box<dyn StreamImpl>> {
     // OSS ioctls are `_IOWR('P', N, int)`: the kernel reads the
     // requested value, snaps it to what the driver supports, and writes
     // the granted value back through the same pointer. Each call here
     // therefore both requests and discovers.
     let mut fmt: c_int = AFMT_S16_LE;
-    if !ioctl_int(&device, SNDCTL_DSP_SETFMT, &mut fmt) || fmt != AFMT_S16_LE {
+    if !negotiate(&device, SNDCTL_DSP_SETFMT, &mut fmt) || fmt != AFMT_S16_LE {
         return Err(Error::UnsupportedFormat {
             backend: "oss",
             detail: format!("driver refused S16_LE (got 0x{fmt:x})"),
@@ -201,15 +202,20 @@ fn configure_and_spawn(
     }
 
     let mut channels: c_int = req.channels.clamp(1, 8) as c_int;
-    if !ioctl_int(&device, SNDCTL_DSP_CHANNELS, &mut channels) || channels < 1 {
+    if !negotiate(&device, SNDCTL_DSP_CHANNELS, &mut channels)
+        || !(1..=i32::from(u16::MAX)).contains(&channels)
+    {
         return Err(Error::UnsupportedFormat {
             backend: "oss",
             detail: format!("driver refused channel count (got {channels})"),
         });
     }
 
-    let mut rate: c_int = req.sample_rate as c_int;
-    if !ioctl_int(&device, SNDCTL_DSP_SPEED, &mut rate) || rate <= 0 {
+    let mut rate = c_int::try_from(req.sample_rate).map_err(|_| Error::UnsupportedFormat {
+        backend: "oss",
+        detail: "sample rate exceeds the OSS integer range".into(),
+    })?;
+    if !negotiate(&device, SNDCTL_DSP_SPEED, &mut rate) || rate <= 0 {
         return Err(Error::UnsupportedFormat {
             backend: "oss",
             detail: format!("driver refused sample rate (got {rate})"),
@@ -433,6 +439,89 @@ mod tests {
     /// (`SNDCTL_DSP_SPEED`) packs as:
     ///   (3 << 30) | (4 << 16) | ('P' << 8) | 2
     /// = 0xC0040000 | 0x5000 | 0x02 = 0xC0045002
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    fn worker_uses_negotiated_geometry_for_clock_buffer_and_latency() {
+        use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+        // Exercise the real worker and controls, replacing only the
+        // format ioctls that require a physical OSS device.
+        let dev = Arc::new(open_device("/dev/null", true).unwrap());
+        let req = StreamRequest::new(44_100, 6).with_start_paused(true);
+        let (tx, rx) = sync_channel(1);
+        let mut stream = configure_and_spawn(
+            dev,
+            req,
+            Box::new(move |samples, info| {
+                samples.fill(0.25);
+                let _ = tx.try_send((samples.len(), info.frames_played));
+            }),
+            |_, request, value| {
+                match request {
+                    SNDCTL_DSP_SETFMT => assert_eq!(*value, AFMT_S16_LE),
+                    SNDCTL_DSP_CHANNELS => {
+                        assert_eq!(*value, 6);
+                        *value = 2;
+                    }
+                    SNDCTL_DSP_SPEED => {
+                        assert_eq!(*value, 44_100);
+                        *value = 48_000;
+                    }
+                    _ => unreachable!(),
+                }
+                true
+            },
+        )
+        .unwrap();
+        let before = rx.recv_timeout(Duration::from_millis(10));
+        let fmt = stream.format();
+        stream.play().unwrap();
+        let after = rx.recv_timeout(Duration::from_secs(5));
+        // Wait until the worker has submitted at least one period.
+        let next = rx.recv_timeout(Duration::from_secs(5));
+        stream.pause().unwrap();
+        let latency = stream.latency();
+        stream.stop();
+        stream.stop();
+        assert_eq!(before, Err(RecvTimeoutError::Timeout));
+        assert_eq!((fmt.channels, fmt.sample_rate), (2, 48_000));
+        assert_eq!(after.unwrap(), (1920, 0));
+        assert!(next.unwrap().1 >= 960);
+        assert_eq!(latency, Some(Duration::from_millis(20)));
+    }
+
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    fn refuses_unsupported_or_unrepresentable_device_geometry() {
+        let dev = Arc::new(open_device("/dev/null", true).unwrap());
+        for (request, reply, rate) in [
+            (SNDCTL_DSP_SETFMT, 0, 48_000),
+            (SNDCTL_DSP_CHANNELS, 0, 48_000),
+            (SNDCTL_DSP_CHANNELS, 65_536, 48_000),
+            (SNDCTL_DSP_SPEED, -1, 48_000),
+            (SNDCTL_DSP_SPEED, 48_000, u32::MAX),
+        ] {
+            let result = configure_and_spawn(
+                dev.clone(),
+                StreamRequest::new(rate, 2),
+                Box::new(|_, _| panic!("invalid geometry")),
+                |_, which, value| {
+                    if which == request {
+                        *value = reply;
+                    }
+                    true
+                },
+            );
+            if let Ok(mut stream) = result {
+                stream.stop();
+                panic!("accepted invalid geometry");
+            }
+            assert!(matches!(
+                result,
+                Err(Error::UnsupportedFormat { backend: "oss", .. })
+            ));
+        }
+    }
+
     #[test]
     fn ioctl_request_numbers_match_uapi_macro() {
         assert_eq!(SNDCTL_DSP_SPEED, 0xC0045002);
