@@ -23,7 +23,7 @@
 //!   `buffer_frames` hint verbatim (default: `sample_rate / 50`, i.e.
 //!   the crate-wide ~20 ms period). A worker thread renders one period
 //!   per tick, paced at roughly the period duration, and advances the
-//!   `frames_played` clock only while playing. Streams start in the
+//!   `frames_played` clock only while playing. By default streams start in the
 //!   playing state, like every real backend in this crate.
 //! - `latency()` models a fixed two-period software queue:
 //!   `Some(2 × period)`.
@@ -238,7 +238,7 @@ impl Backend for MockBackend {
             format: SampleFormat::F32,
         };
         let shared = Arc::new(Shared {
-            playing: AtomicBool::new(true),
+            playing: AtomicBool::new(!req.start_paused),
             shutdown: AtomicBool::new(false),
             frames_played: AtomicU64::new(0),
         });

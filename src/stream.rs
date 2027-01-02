@@ -6,7 +6,7 @@
 //! an OS-owned audio thread (CoreAudio, WASAPI).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use crate::Result;
@@ -37,33 +37,37 @@ pub(crate) trait StreamImpl: Send {
     fn stop(&mut self);
 }
 
+pub(crate) struct CallbackState {
+    pub(crate) volume: AtomicU32,
+    pub(crate) panicked: AtomicBool,
+}
+
 /// Handle to an open audio output stream. Dropping the handle stops the
 /// stream and frees the device.
 ///
-/// Streams start in the **playing** state: the callback begins running
-/// as soon as `open()` returns (every backend behaves this way). Call
-/// [`Stream::pause`] right after opening if you need to prepare a
-/// stream ahead of time.
+/// Streams start playing unless opened with
+/// [`with_start_paused(true)`](crate::StreamRequest::with_start_paused).
 pub struct Stream {
     inner: Box<dyn StreamImpl>,
     stopped: bool,
     /// Last successfully *requested* transport state — see
     /// [`Stream::is_playing`].
     playing: bool,
-    /// Software gain applied to the callback's output, stored as f32
-    /// bits so the audio thread can read it wait-free. Shared with the
-    /// wrapper closure `open()` installs around the user callback.
-    volume: Arc<AtomicU32>,
+    /// Shared with the wrapper around the user callback.
+    callback: Arc<CallbackState>,
 }
 
 impl Stream {
-    pub(crate) fn new(inner: Box<dyn StreamImpl>, volume: Arc<AtomicU32>) -> Self {
+    pub(crate) fn new(
+        inner: Box<dyn StreamImpl>,
+        callback: Arc<CallbackState>,
+        playing: bool,
+    ) -> Self {
         Self {
             inner,
             stopped: false,
-            // Backends hand the stream over already running.
-            playing: true,
-            volume,
+            playing,
+            callback,
         }
     }
 
@@ -80,9 +84,9 @@ impl Stream {
     }
 
     /// The last transport state successfully requested through this
-    /// handle: `true` from `open()` (streams start playing) and after a
-    /// successful [`Stream::play`], `false` after a successful
-    /// [`Stream::pause`] or once the stream is stopped.
+    /// handle. Initially the inverse of [`start_paused`](crate::StreamRequest::start_paused).
+    /// A successful [`Stream::play`] sets this to true and a successful
+    /// [`Stream::pause`] sets it to false.
     ///
     /// This tracks *requests*, not a hardware query — a device yanked
     /// mid-playback doesn't flip it. It answers "did I leave this
@@ -90,6 +94,13 @@ impl Stream {
     /// for its play/pause button.
     pub fn is_playing(&self) -> bool {
         self.playing && !self.stopped
+    }
+
+    /// Has the user callback panicked? If so the stream will render
+    /// silence until closed. Reopen it with a new callback to recover.
+    /// Independent of the requested [transport state](Self::is_playing).
+    pub fn callback_panicked(&self) -> bool {
+        self.callback.panicked.load(Ordering::Relaxed)
     }
 
     /// Set the software volume applied to everything the callback
@@ -105,14 +116,15 @@ impl Stream {
     /// touch the OS mixer volume, so it composes with (rather than
     /// fights) whatever the user set in their sound settings.
     pub fn set_volume(&self, volume: f32) {
-        self.volume
+        self.callback
+            .volume
             .store(volume.max(0.0).to_bits(), Ordering::Relaxed);
     }
 
     /// The current software volume, as last set by
     /// [`Stream::set_volume`] (after clamping). Defaults to `1.0`.
     pub fn volume(&self) -> f32 {
-        f32::from_bits(self.volume.load(Ordering::Relaxed))
+        f32::from_bits(self.callback.volume.load(Ordering::Relaxed))
     }
 
     pub fn format(&self) -> StreamFormat {

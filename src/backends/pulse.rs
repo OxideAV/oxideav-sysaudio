@@ -314,7 +314,7 @@ impl Backend for PulseBackend {
             .buffer_frames
             .map(|f| (f as usize).max(64))
             .unwrap_or_else(|| ((req.sample_rate as usize) / 50).max(64));
-        let paused = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(req.start_paused));
         let stop = Arc::new(AtomicBool::new(false));
         let frames_played = Arc::new(AtomicU64::new(0));
         // Microseconds, published by the worker after each write.
@@ -382,7 +382,10 @@ impl PulseWorkerState {
         let bytes = self.period_frames * self.channels * 4;
 
         while !self.stop.load(Ordering::Relaxed) {
-            if self.paused.load(Ordering::Relaxed) {
+            // A pause or resume during submission applies to the next
+            // period. Charge this period only if we rendered it.
+            let paused = self.paused.load(Ordering::Relaxed);
+            if paused {
                 // Keep the PulseAudio buffer well-fed with silence so
                 // the server doesn't stall out — cork would need the
                 // full async API.
@@ -410,7 +413,7 @@ impl PulseWorkerState {
                     return;
                 }
             }
-            if !self.paused.load(Ordering::Relaxed) {
+            if !paused {
                 self.frames_played
                     .fetch_add(self.period_frames as u64, Ordering::Relaxed);
             }

@@ -990,7 +990,10 @@ unsafe extern "C" fn output_trampoline(
         let samples = frames * state.channels;
         let slice = std::slice::from_raw_parts_mut(buf.mAudioData as *mut f32, samples);
 
-        if state.paused.load(Ordering::Relaxed) {
+        // A pause or resume during submission applies to the next
+        // period. Charge this period only if we rendered it.
+        let paused = state.paused.load(Ordering::Relaxed);
+        if paused {
             for s in slice.iter_mut() {
                 *s = 0.0;
             }
@@ -1003,7 +1006,7 @@ unsafe extern "C" fn output_trampoline(
         }
 
         buf.mAudioDataByteSize = (samples * 4) as u32;
-        if !state.paused.load(Ordering::Relaxed) {
+        if !paused {
             state
                 .frames_played
                 .fetch_add(frames as u64, Ordering::Relaxed);
@@ -1081,7 +1084,7 @@ unsafe fn open_inner(
         let channels = req.channels.clamp(1, 8);
         let asbd = f32_asbd(req.sample_rate as f64, channels);
 
-        let paused = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(req.start_paused));
         let frames_played = Arc::new(AtomicU64::new(0));
 
         let state = Box::new(CallbackState {

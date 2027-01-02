@@ -355,10 +355,8 @@ fn validate_request(backend: &'static str, req: &StreamRequest) -> Result<()> {
 /// from a backend-owned thread with f32 interleaved samples; fill it
 /// with audio to play, or write zeros for silence.
 ///
-/// The returned stream starts in the **playing** state — the callback
-/// begins running as soon as `open()` returns. Call
-/// [`Stream::pause`] first if you need to open ahead of time and start
-/// playback later.
+/// By default the callback can run even before `open()` returns. Use
+/// [`StreamRequest::with_start_paused`] to hold it until [`Stream::play`].
 ///
 /// Unsatisfiable requests (`sample_rate == 0`, `channels == 0`,
 /// `buffer_frames == Some(0)`) are rejected up front with
@@ -381,7 +379,7 @@ fn validate_request(backend: &'static str, req: &StreamRequest) -> Result<()> {
 /// is never invoked again (an `FnMut` that panicked mid-mutation is
 /// not safe to re-enter). The stream stays controllable
 /// (`pause`/`stop`/drop all work); tear it down and reopen to recover
-/// audio.
+/// audio. [`Stream::callback_panicked`] reports this state.
 pub fn open<F>(driver: Driver, req: StreamRequest, cb: F) -> Result<Stream>
 where
     F: FnMut(&mut [f32], &CallbackInfo) + Send + 'static,
@@ -394,14 +392,16 @@ where
     // Stream handle (writer) and this wrapper around the user callback
     // (reader, on the audio thread). Unity gain skips the multiply so
     // the default path costs one relaxed load per period.
-    let volume = Arc::new(AtomicU32::new(1.0f32.to_bits()));
-    let gain = volume.clone();
+    let state = Arc::new(stream::CallbackState {
+        volume: AtomicU32::new(1.0f32.to_bits()),
+        panicked: AtomicBool::new(false),
+    });
+    let callback = state.clone();
     // Panic containment: set once the user callback panics; from then
     // on the wrapper renders silence without re-entering the callback.
-    let poisoned = AtomicBool::new(false);
     let mut cb = cb;
     let wrapped = move |out: &mut [f32], info: &CallbackInfo| {
-        if poisoned.load(Ordering::Relaxed) {
+        if callback.panicked.load(Ordering::Relaxed) {
             out.fill(0.0);
             return;
         }
@@ -410,19 +410,20 @@ where
         // `out` is fully overwritten with silence below.
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(out, info)));
         if caught.is_err() {
-            poisoned.store(true, Ordering::Relaxed);
+            callback.panicked.store(true, Ordering::Relaxed);
             out.fill(0.0);
             return;
         }
-        let g = f32::from_bits(gain.load(Ordering::Relaxed));
+        let g = f32::from_bits(callback.volume.load(Ordering::Relaxed));
         if g != 1.0 {
             for s in out.iter_mut() {
                 *s *= g;
             }
         }
     };
+    let playing = !req.start_paused;
     let inner = driver.inner.open(req, Box::new(wrapped))?;
-    Ok(Stream::new(inner, volume))
+    Ok(Stream::new(inner, state, playing))
 }
 
 /// Convenience wrapper for `open(default_driver(), …)`.

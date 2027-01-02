@@ -351,6 +351,8 @@ fn panicking_callback_is_contained_and_stream_survives() {
         got.iter().all(|&x| x == 0.0),
         "panicked period leaked non-silence to the backend"
     );
+    assert!(stream.callback_panicked());
+    assert!(stream.is_playing());
     // The callback must never be re-entered after its panic.
     assert_eq!(
         calls.load(Ordering::Relaxed),
@@ -418,4 +420,27 @@ fn capture_sink_sees_exactly_what_the_callback_rendered() {
         got.iter().all(|&x| x == 0.5),
         "captured samples differ from what the callback wrote"
     );
+}
+
+#[test]
+fn open_paused_arms_the_first_callback_at_frame_zero() {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let req = StreamRequest::new(48_000, 2)
+        .with_buffer_frames(Some(128))
+        .with_start_paused(true);
+    let mut stream = open(mock_driver(), req, move |out, info| {
+        out.fill(0.0);
+        let _ = tx.try_send(info.frames_played);
+    })
+    .unwrap();
+    assert!(!stream.is_playing());
+    assert_eq!(
+        rx.recv_timeout(Duration::from_millis(30)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    );
+    stream.set_volume(0.25);
+    stream.play().unwrap();
+    assert_eq!(rx.recv_timeout(DEADLINE).unwrap(), 0);
+    assert!(!stream.callback_panicked());
+    assert_eq!(stream.volume(), 0.25);
 }

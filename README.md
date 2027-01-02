@@ -72,13 +72,17 @@ let req = StreamRequest::new(48_000, 2);
 let mut stream = open_default(req, |out, _info| {
     out.fill(0.0); // silence
 })?;
-// Streams start in the playing state — the callback is already
-// running. pause()/play() toggle it; is_playing() reports the last
-// requested transport state.
+// Streams start playing by default.
 stream.pause()?;
 stream.play()?;
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
+
+Use `req.with_start_paused(true)` to open a device ahead of time. The
+first callback waits for `stream.play()?` and starts at frame zero.
+`stream.is_playing()` reports the requested playback state.
+`stream.callback_panicked()` tells you if a panic silenced the stream.
+Reopen the device with a fresh callback to resume audio in that case.
 
 Requests no backend could satisfy (`sample_rate == 0`,
 `channels == 0`, `buffer_frames == Some(0)`) are rejected up front

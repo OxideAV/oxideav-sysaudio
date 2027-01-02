@@ -33,7 +33,9 @@ fn null_pcm_preserves_callback_position_across_pause() {
     let timeout = Duration::from_secs(5);
     let (sent, received) = channel();
     let (proceed, wait) = channel();
-    let req = StreamRequest::new(44_100, 2).with_buffer_frames(Some(256));
+    let req = StreamRequest::new(44_100, 2)
+        .with_buffer_frames(Some(256))
+        .with_start_paused(true);
     let mut periods = 0;
     let mut stream = open_on(driver, &null, req, move |buf, info| {
         buf.fill(0.0);
@@ -46,6 +48,14 @@ fn null_pcm_preserves_callback_position_across_pause() {
         }
     })
     .unwrap();
+    assert!(!stream.is_playing());
+    assert!(!stream.callback_panicked());
+    assert_eq!(
+        received.recv_timeout(Duration::from_millis(50)),
+        Err(RecvTimeoutError::Timeout)
+    );
+    stream.play().unwrap();
+    assert!(stream.is_playing());
     let format = stream.format();
     assert_eq!(format.channels, 2);
     assert_eq!(format.sample_rate, 44_100);

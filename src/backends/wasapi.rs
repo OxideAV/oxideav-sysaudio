@@ -1043,7 +1043,7 @@ unsafe fn open_inner(
         };
 
         let stop = Arc::new(AtomicBool::new(false));
-        let paused = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(req.start_paused));
         let frames_played = Arc::new(AtomicU64::new(0));
         // Latest GetCurrentPadding in frames — read by the worker and
         // published for `latency()`.
@@ -1180,7 +1180,10 @@ impl WasapiWorkerState {
                 }
                 let slice = &mut f32_scratch[..samples];
 
-                if self.paused.load(Ordering::Relaxed) {
+                // A pause or resume during submission applies to the next
+                // period. Charge this period only if we rendered it.
+                let paused = self.paused.load(Ordering::Relaxed);
+                if paused {
                     for s in slice.iter_mut() {
                         *s = 0.0;
                     }
@@ -1206,7 +1209,7 @@ impl WasapiWorkerState {
                 if hr != S_OK {
                     return;
                 }
-                if !self.paused.load(Ordering::Relaxed) {
+                if !paused {
                     self.frames_played
                         .fetch_add(avail as u64, Ordering::Relaxed);
                 }

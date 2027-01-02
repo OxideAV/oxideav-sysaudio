@@ -27,6 +27,9 @@ pub struct StreamRequest {
     /// `None` lets the backend pick. Backends treat this as a hint, not
     /// a constraint.
     pub buffer_frames: Option<u32>,
+    /// Keep the callback idle until [`play`](crate::Stream::play). Defaults
+    /// to false. While paused, a backend may still send silence.
+    pub start_paused: bool,
     /// Bind the stream to a specific enumerated device, identified by the
     /// opaque `id` returned in [`Device::id`] by the same backend's
     /// [`crate::Driver::output_devices`] call.
@@ -85,8 +88,17 @@ impl StreamRequest {
             channels,
             format: SampleFormat::F32,
             buffer_frames: None,
+            start_paused: false,
             device: None,
         }
+    }
+
+    /// Set whether to defer the first callback until [`play`](crate::Stream::play).
+    /// This lets the producer queue data or set a gain before rendering starts.
+    #[must_use]
+    pub fn with_start_paused(mut self, paused: bool) -> Self {
+        self.start_paused = paused;
+        self
     }
 
     /// Bind this request to a specific enumerated device, identified by

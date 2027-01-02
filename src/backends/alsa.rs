@@ -650,7 +650,7 @@ unsafe fn configure_and_spawn(
 
         let period_frames = period_actual.max(period) as usize;
         let channels = want_ch as usize;
-        let paused = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(req.start_paused));
         let stop = Arc::new(AtomicBool::new(false));
         // Latest `snd_pcm_delay()` reading, in frames. Negative values are
         // ALSA's "the PCM is ahead of us" which shouldn't happen for

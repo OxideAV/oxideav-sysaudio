@@ -228,7 +228,7 @@ fn configure_and_spawn(
     let sample_rate = rate as u32;
 
     let stop = Arc::new(AtomicBool::new(false));
-    let paused = Arc::new(AtomicBool::new(false));
+    let paused = Arc::new(AtomicBool::new(req.start_paused));
     // OSS has no `SNDCTL_DSP_GETODELAY`-equivalent we can rely on across
     // every kernel; we publish the queued-byte estimate (period_frames
     // × channels × 2 bytes/frame) instead so `Stream::latency()` reports
